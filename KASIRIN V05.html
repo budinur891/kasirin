@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kasirin V.05 - Fixed Undo/Redo</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.6.2/sql-wasm.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.23/jspdf.plugin.autotable.min.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; background-color: #f4f7f6; display: flex; flex-direction: column; align-items: center; padding: 20px; }
+        .container { background: #fff; padding: 25px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); width: 100%; max-width: 450px; margin-bottom: 20px; }
+        .btn-db { width: 100%; background: #333; color: white; padding: 12px; border: none; border-radius: 8px; cursor: pointer; margin-bottom: 15px; font-weight: bold; }
+        .input-group { margin-bottom: 15px; }
+        label { display: block; margin-bottom: 5px; font-weight: bold; font-size: 0.9em; }
+        input { width: 100%; padding: 12px; border: 2px solid #ddd; border-radius: 8px; box-sizing: border-box; }
+        .button-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        button.action { padding: 12px; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; color: white; text-transform: uppercase; }
+        .pemasukan { background: #28a745; } .pengeluaran { background: #dc3545; } .piutang { background: #007bff; } .hutang { background: #ffc107; color: #333 !important; }
+        
+        .report-section { width: 100%; max-width: 900px; background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); }
+        .report-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 15px; gap: 10px; }
+        .header-left { display: flex; align-items: center; gap: 15px; }
+        .header-right { display: flex; gap: 10px; }
+        .undo-redo-btn { background: none; border: none; font-size: 24px; cursor: pointer; color: #303f9f; transition: 0.2s; }
+        .undo-redo-btn:disabled { color: #ccc; cursor: default; }
+        .btn-red { background: #b71c1c; color: white; padding: 8px 15px; border: none; border-radius: 20px; font-weight: bold; cursor: pointer; }
+
+        table { width: 100%; border-collapse: collapse; }
+        th { background-color: #007bff; color: white; padding: 12px; text-align: left; text-transform: uppercase; font-size: 0.8em; }
+        td { padding: 12px; border-bottom: 1px solid #eee; font-size: 0.9em; }
+        .type-tag { padding: 4px 8px; border-radius: 4px; font-size: 0.75em; font-weight: bold; color: white; text-align: center; display: inline-block; min-width: 80px; }
+        .trash-btn { background: #dc3545; color: white; border: none; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <button class="btn-db" onclick="initDatabase()">📁 HUBUNGKAN DATABASE (.DB)</button>
+        <div class="input-group">
+            <label>KETERANGAN</label>
+            <input type="text" id="keterangan" placeholder="Keterangan transaksi...">
+        </div>
+        <div class="input-group">
+            <label>NOMINAL (RP)</label>
+            <input type="number" id="nominal" placeholder="0">
+        </div>
+        <div class="button-grid">
+            <button class="action pemasukan" onclick="addEntry('Pemasukan')">Pemasukan</button>
+            <button class="action pengeluaran" onclick="addEntry('Pengeluaran')">Pengeluaran</button>
+            <button class="action piutang" onclick="addEntry('Piutang')">Piutang</button>
+            <button class="action hutang" onclick="addEntry('Hutang')">Hutang</button>
+        </div>
+    </div>
+
+    <div class="report-section">
+        <div class="report-header">
+            <div class="header-left">
+                <h3 style="margin:0">Riwayat Transaksi Terakhir</h3>
+                <button class="undo-redo-btn" id="undoBtn" onclick="undo()" title="Undo" disabled>↶</button>
+                <button class="undo-redo-btn" id="redoBtn" onclick="redo()" title="Redo" disabled>↷</button>
+            </div>
+            <div class="header-right">
+                <button class="btn-red" onclick="exportPDF()">EXPORT PDF</button>
+                <button class="btn-red" onclick="clearReport()">CLEAR REPORT</button>
+            </div>
+        </div>
+
+        <table id="reportTable">
+            <thead>
+                <tr>
+                    <th>Tanggal & Waktu</th>
+                    <th>Tipe</th>
+                    <th>Keterangan</th>
+                    <th>Nominal</th>
+                    <th>Aksi</th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+
+    <script>
+        let db;
+        let fileHandle;
+        let SQL; // Library SQL global
+        let historyStack = [];
+        let redoStack = [];
+
+        // Load SQL Engine
+        initSqlJs({ locateFile: f => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.6.2/${f}` }).then(res => {
+            SQL = res;
+        });
+
+        async function initDatabase() {
+            try {
+                [fileHandle] = await window.showOpenFilePicker();
+                const file = await fileHandle.getFile();
+                const buffer = await file.arrayBuffer();
+                db = new SQL.Database(new Uint8Array(buffer));
+                db.run("CREATE TABLE IF NOT EXISTS transaksi (id INTEGER PRIMARY KEY AUTOINCREMENT, tanggal TEXT, waktu TEXT, tipe TEXT, keterangan TEXT, nominal REAL)");
+                refreshTable();
+                alert("Database Terhubung!");
+            } catch (e) { alert("Gagal memuat database."); }
+        }
+
+        async function saveToFile() {
+            if (!fileHandle) return;
+            const data = db.export();
+            const writable = await fileHandle.createWritable();
+            await writable.write(data);
+            await writable.close();
+            updateUndoRedoButtons();
+        }
+
+        function saveState() {
+            // Ambil snapshot database sebelum berubah
+            historyStack.push(db.export());
+            redoStack = []; // Reset redo saat ada aksi baru
+        }
+
+        async function addEntry(type) {
+            if (!db) return alert("Hubungkan DB dulu!");
+            const ket = document.getElementById('keterangan').value;
+            const nom = document.getElementById('nominal').value;
+            if (!ket || !nom) return alert("Isi data lengkap!");
+
+            saveState();
+            const now = new Date();
+            const tgl = now.toLocaleDateString('id-ID');
+            const jam = now.toLocaleTimeString('id-ID', {hour:'2-digit', minute:'2-digit'}).replace(':', '.');
+
+            db.run("INSERT INTO transaksi (tanggal, waktu, tipe, keterangan, nominal) VALUES (?,?,?,?,?)", [tgl, jam, type, ket, parseFloat(nom)]);
+            await saveToFile();
+            document.getElementById('keterangan').value = '';
+            document.getElementById('nominal').value = '';
+            refreshTable();
+        }
+
+        async function deleteItem(id) {
+            if (!confirm("Hapus item ini?")) return;
+            saveState();
+            db.run("DELETE FROM transaksi WHERE id = ?", [id]);
+            await saveToFile();
+            refreshTable();
+        }
+
+        async function clearReport() {
+            if (!confirm("Hapus SELURUH laporan?")) return;
+            saveState();
+            db.run("DELETE FROM transaksi");
+            await saveToFile();
+            refreshTable();
+        }
+
+        function undo() {
+            if (historyStack.length === 0) return;
+            redoStack.push(db.export());
+            const prevState = historyStack.pop();
+            db = new SQL.Database(prevState);
+            saveToFile();
+            refreshTable();
+        }
+
+        function redo() {
+            if (redoStack.length === 0) return;
+            historyStack.push(db.export());
+            const nextState = redoStack.pop();
+            db = new SQL.Database(nextState);
+            saveToFile();
+            refreshTable();
+        }
+
+        function updateUndoRedoButtons() {
+            document.getElementById('undoBtn').disabled = historyStack.length === 0;
+            document.getElementById('redoBtn').disabled = redoStack.length === 0;
+        }
+
+        function refreshTable() {
+            const tbody = document.querySelector("#reportTable tbody");
+            tbody.innerHTML = "";
+            if(!db) return;
+            const res = db.exec("SELECT id, tanggal, waktu, tipe, keterangan, nominal FROM transaksi ORDER BY id DESC LIMIT 20");
+            if (res.length > 0) {
+                res[0].values.forEach(row => {
+                    const color = row[3]==='Pemasukan'?'#28a745':(row[3]==='Pengeluaran'?'#dc3545':(row[3]==='Piutang'?'#007bff':'#ffc107'));
+                    const textColor = row[3]==='Hutang'?'#333':'white';
+                    tbody.innerHTML += `<tr>
+                        <td><small>${row[1]}</small><br><b>${row[2]}</b></td>
+                        <td><span class="type-tag" style="background:${color}; color:${textColor}">${row[3]}</span></td>
+                        <td>${row[4]}</td>
+                        <td><b>Rp ${row[5].toLocaleString('id-ID')}</b></td>
+                        <td><button class="trash-btn" onclick="deleteItem(${row[0]})">🗑</button></td>
+                    </tr>`;
+                });
+            }
+            updateUndoRedoButtons();
+        }
+
+        function exportPDF() {
+            if(!db) return alert("Database belum terhubung!");
+            const { jsPDF } = window.jspdf;
+            const doc = new jsPDF();
+            doc.text("Laporan Transaksi Kasirin", 14, 15);
+            doc.autoTable({ html: '#reportTable', margin: { top: 25 }, columns: [0,1,2,3] });
+            doc.save(`Laporan_${new Date().getTime()}.pdf`);
+        }
+    </script>
+</body>
+</html>
